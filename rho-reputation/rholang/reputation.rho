@@ -1,0 +1,237 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// reputation.rho — the coordination layer.
+//
+// TARGET: rholang 1.4 (MeTTaIL), which refines the 1.2 CFL by typing channels
+// according to the `language!` definition they carry and by growing a `where`
+// clause on the for-comprehension:
+//
+//   for( p_11 <- c_11 & … ; … ; p_1n <- c_1n & … where φ )P
+//
+//   φ, ψ ::= true | false | ground-formula-from-a-language-def
+//          | ~φ | φ & ψ | φ \/ ψ | φ => ψ
+//          | spatial-connectives-from-a-language-def | <K>φ
+//
+// STATUS, corrected after reading the branch:
+//
+//   * The `where` clause IS landed, end to end. rholang-rs rev c163755 is the
+//     merge of feat/where-clauses: tree-sitter `receipt`/`case`/`branch` all
+//     take `optional(seq('where', field('guard', $._proc)))`;
+//     `Receipt { binds, guard: Option<AnnProc> }` in rholang-parser/src/ast.rs;
+//     `Receive.condition` and `MatchCase.guard` in RhoTypes.proto; normalizer
+//     wiring in p_input_normalizer.rs; reducer evaluation at reduce.rs:1039,
+//     substituted at depth 1 and held on the TaggedContinuation so cross-channel
+//     guards see every bound variable, committing only on GBool(true).
+//
+//   * What is missing is the MODALITY. The guard's language is ordinary boolean
+//     rholang (`field('guard', $._proc)`), not the OSLF-generated logic. There
+//     is no `<K>φ`.
+//
+//   * That gap is small. What sits between the modality brackets is merely a
+//     ONE-HOLED CONTEXT, and the branch already carries the behaviour check
+//     (ported from the ascent implementation in mettail-rust, whose generated
+//     congruence rules ARE rewriting-under-a-context). The work is to keep the
+//     context as a label rather than quotient it away, and to admit `<K>φ` in
+//     the guard grammar.
+//
+//   * `language!` is not in f1r3node at all; it lives in mettail-rust.
+//
+// So: the blocks below do not run on the branch today, and the reason is the
+// modality and the DDL, not the `where` plumbing.
+//
+// What this file must make evident, by containing no code that does otherwise:
+//   * no contract consults a list of who may do what;
+//   * the only gates are possession of a name, satisfaction of a formula, and
+//     funding;
+//   * asserting, vouching and refuting are all the same kind of act — each puts
+//     its author's own standing at risk.
+// ─────────────────────────────────────────────────────────────────────────────
+
+new
+  // The reputation object language. `language!` is the DDL: types, equations,
+  // rewrites. OSLF generates the spatial-behavioural logic from it, and that
+  // generated logic is what may appear in a `where` clause below.
+  Reputation,
+  registry,          // scope ↦ the claim contracts for that namespace
+  stdout(`rho:io:stdout`)
+in {
+
+  language!(Reputation) {
+    types  { Party, Formula, Claim, Trace }
+
+    terms  {
+      // "This term of mine satisfies φ."
+      Claim . assertion( subject: Trace, phi: Formula, deps: Bag(Claim) ) ,
+      // A higher-order conditional claim: I assert THAT claim's content in my
+      // own subject position. Nothing transfers; what moves is a conditional I
+      // authored. When the target falls, this falls with it.
+      Claim . vouch( target: Claim ) ,
+      // Itself a claim, hence itself refutable — which is what dissolves
+      // negative-evidence weaponisation by symmetry rather than by rate limits.
+      Claim . refutation( target: Claim, material: Trace )
+    }
+
+    equations {
+      // A vouch asserts exactly its target's content. This equation is the
+      // whole of falls-together: there is no propagation machinery, because
+      // there are not two things to keep in step.
+      content( vouch(c) ) = content( c )
+    }
+
+    rewrites {
+      // Γ-discharge. A claim with an outstanding dependency cannot reduce; it
+      // reduces one premise at a time as the premises are supplied. This is the
+      // operational content of `Γ ⊢ @A : φ` — Γ is not a field, it is what the
+      // process is blocked on.
+      discharge . assertion(s, phi, {c, ...rest}) ~> assertion(s, phi, rest)
+    }
+
+    logic {
+      // The connectives admitted in the generated logic. THIS IS A REAL DESIGN
+      // DECISION WITH A REAL COST, and it is made here rather than discovered
+      // in review.
+      //
+      // Fixed points are required: Sterling is ν, Proven is μ (see §4 below).
+      // Model checking a μ-calculus is decidable for finite-state systems and
+      // not in general, so the fragment is restricted and everything else is
+      // priced with an inference budget. A logic whose model checking
+      // terminates is necessarily not adequate for the whole of a
+      // Turing-complete GSLT; we take the trade deliberately and expose it as
+      // the third verdict, `Refused`.
+      connectives { true, false, ~, &, \/, =>, |, <_>, [_], @_, mu, nu }
+      budget      { inference: 50000 }
+    }
+  }
+
+  // ───────────────────────────────────────────────────────────────────────────
+  // 1. A party's standing channel
+  //
+  // `new`-bound, therefore UNFORGEABLE. Handing this name out is what creates
+  // the witnessing radius, and nobody administers that: it is a fact about
+  // which names propagated, not a manifest that can be captured or rotated.
+  //
+  // Note what is NOT done here: no reflected name `@[*party, @phi]`. A reflected
+  // name is derivable by anyone who knows the components — unguessable but
+  // FORGEABLE — and so cannot carry authority. Compare f1r3node's
+  // `cost_accounting/sig.rs`, where `DOMAIN_BOUND` keys a `new`-bound signature
+  // on its binder's identity for exactly this reason.
+  // ───────────────────────────────────────────────────────────────────────────
+
+  contract registry(@scope, ret) = {
+    new standing, submit, refute, vouchFor, query in {
+
+      // ─────────────────────────────────────────────────────────────────────
+      // 2. Assert a claim.
+      //
+      // The `where` clause is the admission gate. There is nothing else: no
+      // capability lookup, no issuer registry, no authorization version.
+      // ─────────────────────────────────────────────────────────────────────
+      for ( @author <- submit & @subject <- submit & @phi <- submit
+            where <K>phi ) {
+        standing!( assertion(subject, phi, Nil) )
+      } |
+
+      // Γ-discharge as a join. The claim cannot fire until every premise it
+      // leans on has been supplied on the premise author's own standing
+      // channel — which the claimant can only read if it holds that name.
+      //
+      // Retract a premise and the dependent claim stops being derivable. That
+      // is the invalidation cascade, and it needs no reverse-dependency index,
+      // no fanout benchmark, and no policy-bounded affected-context set.
+      for ( @pB <- standing & @pC <- standing
+            where <K>psiStore & <K>psiAuth ) {
+        standing!( assertion(subjectA, phiDb, Nil) )
+      } |
+
+      // ─────────────────────────────────────────────────────────────────────
+      // 3. Refute.
+      //
+      // `where ~phi` is the well-formedness condition the vendor design lacks.
+      // A submission that does not falsify the target NEVER FIRES THE COMM —
+      // it is not recorded as disputed, it is not recorded at all. An
+      // irrelevant accusation is not an accusation.
+      //
+      // The goal is wrapped once per reflection layer of the material: a quoted
+      // report is not the behaviour and has no transitions, so without the
+      // wrapping it would vacuously refute anything. A relay must show its
+      // CONTENT falsifies — `@(~phi)`, not `~phi`.
+      //
+      // Budget exhaustion yields Refused, and Refused does not admit here. "We
+      // could not check in time" may not become "you are guilty".
+      // ─────────────────────────────────────────────────────────────────────
+      for ( @target <- refute & @material <- refute
+            where ~contentOf(target) ) {
+        standing!( refutation(target, material) )
+      } |
+
+      // ─────────────────────────────────────────────────────────────────────
+      // 4. Vouch.
+      //
+      // Vouching is claiming. The voucher stakes its own standing, and the
+      // second conjunct wires the fall: when the target is refuted, the vouch
+      // is refuted. A vouching ring is therefore a SHARED FATE, not shared
+      // credit — one failure takes the whole ring, so collusion buys correlated
+      // exposure and nothing else.
+      //
+      // The persistent receive `<=` matters: the wiring must survive the first
+      // firing, or a ring could be dissolved by triggering it once.
+      // ─────────────────────────────────────────────────────────────────────
+      for ( @target <- vouchFor ) {
+        standing!( vouch(target) ) |
+        for ( _ <= refutedOf(target) ) => { refutedOf(vouch(target))!(Nil) }
+      } |
+
+      // ─────────────────────────────────────────────────────────────────────
+      // 5. Query the class.
+      //
+      // Stellar and Sterling are NOT projections. They are formulae, decided
+      // here in the `where` clause — no policy version, no cadence, no
+      // snapshot, no certification committee.
+      //
+      //   Sterling(A) ≡ νX. ( ∀c ∈ Claims(A). ~Refuted(c) ) & [·]X
+      //   Proven      ≡ μS. { A : ∀c ∈ Claims(A). ∀d ∈ deps(c).
+      //                            author(d) ∈ S & ~Refuted(d) }
+      //   Stellar(A)  ≡ Proven(A) & Sterling(A)
+      //
+      // The LEAST fixed point in `Proven` is what excludes the collusive
+      // attestation ring, and it is the only thing that does: the ring
+      // satisfies the coinductive condition vacuously and would survive ν.
+      //
+      // Over an append-only ledger with permanent refutation the temporal ν
+      // collapses to a pointwise check, since the property can only ever go
+      // from true to false. Worth stating as a small theorem rather than
+      // leaving it to look like an optimisation.
+      // ─────────────────────────────────────────────────────────────────────
+      for ( @party <- query & ack <- query
+            where nu(X, allClaimsUnrefuted(party) & [_]X)
+                & mu(S, allPremisesIn(party, S)) ) {
+        ack!( "Stellar" )
+      } |
+      for ( @party <- query & ack <- query
+            where nu(X, allClaimsUnrefuted(party) & [_]X) ) {
+        ack!( "Sterling" )
+      } |
+
+      ret!( (*submit, *refute, *vouchFor, *query) )
+    }
+  } |
+
+  // ───────────────────────────────────────────────────────────────────────────
+  // 6. What is deliberately absent
+  //
+  //   * no truster manifest, issuer-capability registry, or authorization
+  //     version — Invariant I;
+  //   * no `type: String` or `scope: String` field — Invariant II; a type is a
+  //     formula and a scope is a namespace `@psi`;
+  //   * no evidence_level field — the level is read off the reflection depth
+  //     and the transition label, never declared;
+  //   * no party-level number anywhere in a response — the tail is graded
+  //     locally by whoever needs a grade, under their own policy, from evidence
+  //     they have verified themselves.
+  //
+  // The consumer boundary is unchanged from the vendor's AD-6: a result becomes
+  // consumer state only after independent verification and an ordinary
+  // consumer-local deploy. That part of their design is right.
+  // ───────────────────────────────────────────────────────────────────────────
+
+  stdout!("reputation shard up: no ACL was installed, because there is none")
+}

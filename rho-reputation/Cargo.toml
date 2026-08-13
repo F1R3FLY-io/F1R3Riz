@@ -1,0 +1,11 @@
+[package]
+name = "rho-reputation"
+version = "0.1.0"
+edition = "2021"
+description = "Prototype: reputation as spatial-behavioural claims. No ACLs, no scores."
+
+[dependencies]
+
+[[bin]]
+name = "demo"
+path = "src/bin/demo.rs"
